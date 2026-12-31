@@ -15,10 +15,10 @@ for (const arg of rawArgs.slice(1)) {
   }
 }
 
-const nextBin = path.resolve(process.cwd(), 'node_modules', '.bin', 'next');
-const child = spawn(nextBin, [mode, '-p', port, '-H', host], {
+const nextBin = path.resolve(process.cwd(), 'node_modules', 'next', 'dist', 'bin', 'next');
+const child = spawn(process.execPath, [nextBin, mode, '-p', port, '-H', host], {
   stdio: 'inherit',
-  env: process.env,
+  env: { ...process.env, PORT: port },
 });
 
 for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {

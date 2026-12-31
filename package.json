@@ -6,12 +6,15 @@
   "scripts": {
     "dev": "node scripts/run-next.mjs dev",
     "start": "node scripts/run-next.mjs start",
-    "build": "NODE_ENV=production next build",
-    "clean": "rm -rf .next dist server.js",
+    "build": "NODE_ENV=production next build && npx @opennextjs/cloudflare build",
+    "preview": "npx @opennextjs/cloudflare preview",
+    "deploy": "npx wrangler deploy",
+    "clean": "rm -rf .next dist .open-next server.js",
     "lint": "tsc --noEmit"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
+    "@opennextjs/cloudflare": "^1.21.2",
     "@tailwindcss/postcss": "^4.3.5",
     "@tailwindcss/vite": "^4.1.14",
     "@types/react": "^19.3.4",
@@ -24,7 +27,8 @@
     "next": "^16.5.3",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
-    "vite": "^6.2.3"
+    "vite": "^6.2.3",
+    "wrangler": "^4.177.0"
   },
   "devDependencies": {
     "@types/node": "^22.14.0",
