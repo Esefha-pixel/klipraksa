@@ -1,0 +1,6 @@
+{
+  "name": "ViralClip AI - Clipper Generator",
+  "description": "Aplikasi AI Clipper Generator untuk mendeteksi cuplikan video YouTube viral, penambahan watermark custom, serta integrasi otomatis unggah ke media sosial.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
