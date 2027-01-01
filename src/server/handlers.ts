@@ -11,8 +11,8 @@ export interface HandlerResult {
   body: Record<string, unknown>;
 }
 
-function getGeminiClient(): GoogleGenAI | null {
-  const apiKey = process.env.GEMINI_API_KEY;
+function getGeminiClient(overrideApiKey?: string): GoogleGenAI | null {
+  const apiKey = (overrideApiKey ?? process.env.GEMINI_API_KEY ?? '').trim();
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
     return null;
   }
@@ -246,7 +246,7 @@ const CAPTION_RESPONSE_SCHEMA = {
   required: ['caption', 'hashtags'],
 };
 
-export async function handleAnalyzeYouTube(payload: unknown): Promise<HandlerResult> {
+export async function handleAnalyzeYouTube(payload: unknown, apiKey?: string): Promise<HandlerResult> {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
     return { status: 400, body: { error: 'Payload permintaan tidak valid.' } };
   }
@@ -270,12 +270,12 @@ export async function handleAnalyzeYouTube(payload: unknown): Promise<HandlerRes
     };
   }
 
-  const ai = getGeminiClient();
+  const ai = getGeminiClient(apiKey);
   if (!ai) {
     return {
       status: 503,
       body: {
-        error: 'Kunci API Gemini belum dikonfigurasi di server. Silakan atur GEMINI_API_KEY di Settings > Secrets.',
+        error: 'Kunci API Gemini belum dikonfigurasi di server. Silakan tambahkan GEMINI_API_KEY di Variables and Secrets server lalu deploy ulang.',
       },
     };
   }
@@ -442,7 +442,7 @@ Pastikan:
   }
 }
 
-export async function handleGenerateCaption(payload: unknown): Promise<HandlerResult> {
+export async function handleGenerateCaption(payload: unknown, apiKey?: string): Promise<HandlerResult> {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
     return { status: 400, body: { error: 'Payload permintaan tidak valid.' } };
   }
@@ -459,12 +459,12 @@ export async function handleGenerateCaption(payload: unknown): Promise<HandlerRe
   const platformInput = typeof data.platform === 'string' ? data.platform : 'tiktok';
   const platform = (ALLOWED_PLATFORMS as readonly string[]).includes(platformInput) ? platformInput : 'tiktok';
 
-  const ai = getGeminiClient();
+  const ai = getGeminiClient(apiKey);
   if (!ai) {
     return {
       status: 503,
       body: {
-        error: 'Kunci API Gemini belum dikonfigurasi di server. Silakan atur GEMINI_API_KEY di Settings > Secrets.',
+        error: 'Kunci API Gemini belum dikonfigurasi di server. Silakan tambahkan GEMINI_API_KEY di Variables and Secrets server lalu deploy ulang.',
       },
     };
   }
@@ -582,7 +582,7 @@ function formatHHMMSS(totalSeconds: number): string {
   return [h, m, s].map((v) => String(v).padStart(2, '0')).join(':');
 }
 
-export async function handleAnalyzeTranscript(payload: unknown): Promise<HandlerResult> {
+export async function handleAnalyzeTranscript(payload: unknown, apiKey?: string): Promise<HandlerResult> {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
     return { status: 400, body: { error: 'Payload permintaan tidak valid.' } };
   }
@@ -604,12 +604,12 @@ export async function handleAnalyzeTranscript(payload: unknown): Promise<Handler
     };
   }
 
-  const ai = getGeminiClient();
+  const ai = getGeminiClient(apiKey);
   if (!ai) {
     return {
       status: 503,
       body: {
-        error: 'Kunci API Gemini belum dikonfigurasi di server. Silakan atur GEMINI_API_KEY di Settings > Secrets.',
+        error: 'Kunci API Gemini belum dikonfigurasi di server. Silakan tambahkan GEMINI_API_KEY di Variables and Secrets server lalu deploy ulang.',
       },
     };
   }
