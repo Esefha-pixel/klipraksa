@@ -6,10 +6,12 @@
   "scripts": {
     "dev": "node scripts/run-next.mjs dev",
     "start": "node scripts/run-next.mjs start",
-    "build": "NODE_ENV=production next build && npx @opennextjs/cloudflare build",
-    "preview": "npx @opennextjs/cloudflare preview",
-    "deploy": "npx wrangler deploy",
-    "clean": "rm -rf .next dist .open-next server.js",
+    "build": "NODE_ENV=production next build && NODE_ENV=production opennextjs-cloudflare build --skipNextBuild",
+    "build:next": "NODE_ENV=production next build",
+    "build:cf": "NODE_ENV=production opennextjs-cloudflare build",
+    "preview": "NODE_ENV=production opennextjs-cloudflare build && opennextjs-cloudflare preview",
+    "deploy": "NODE_ENV=production opennextjs-cloudflare build && opennextjs-cloudflare deploy",
+    "clean": "rm -rf .next dist .open-next .wrangler server.js",
     "lint": "tsc --noEmit"
   },
   "dependencies": {
