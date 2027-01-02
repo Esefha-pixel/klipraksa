@@ -11,15 +11,272 @@ export interface HandlerResult {
   body: Record<string, unknown>;
 }
 
-function getGeminiClient(overrideApiKey?: string): GoogleGenAI | null {
-  const apiKey = (overrideApiKey ?? process.env.GEMINI_API_KEY ?? '').trim();
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+export interface AiProviderConfig {
+  geminiApiKey?: string;
+  freeLlmBaseUrl?: string;
+  freeLlmApiKey?: string;
+  freeLlmModel?: string;
+}
+
+const DEFAULT_FREELLM_MODEL = 'auto';
+const FREELLM_TIMEOUT_MS = 45000;
+
+function normalizeConfig(configOrKey?: string | AiProviderConfig): AiProviderConfig {
+  if (typeof configOrKey === 'string') {
+    return {
+      geminiApiKey: configOrKey.trim() || undefined,
+      freeLlmBaseUrl: process.env.FREELLMAPI_BASE_URL?.trim() || undefined,
+      freeLlmApiKey: process.env.FREELLMAPI_API_KEY?.trim() || undefined,
+      freeLlmModel: process.env.FREELLMAPI_MODEL?.trim() || undefined,
+    };
+  }
+  return {
+    geminiApiKey: (configOrKey?.geminiApiKey ?? process.env.GEMINI_API_KEY ?? '').trim() || undefined,
+    freeLlmBaseUrl: (configOrKey?.freeLlmBaseUrl ?? process.env.FREELLMAPI_BASE_URL ?? '').trim() || undefined,
+    freeLlmApiKey: (configOrKey?.freeLlmApiKey ?? process.env.FREELLMAPI_API_KEY ?? '').trim() || undefined,
+    freeLlmModel: (configOrKey?.freeLlmModel ?? process.env.FREELLMAPI_MODEL ?? '').trim() || undefined,
+  };
+}
+
+function getGeminiClient(apiKey?: string): GoogleGenAI | null {
+  const normalizedKey = (apiKey ?? '').trim();
+  if (!normalizedKey || normalizedKey === 'MY_GEMINI_API_KEY') {
     return null;
   }
   return new GoogleGenAI({
-    apiKey,
+    apiKey: normalizedKey,
     httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
   });
+}
+
+function normalizeFreeLlmEndpoint(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return null;
+    }
+    if (parsed.username || parsed.password) {
+      return null;
+    }
+    const cleanPath = parsed.pathname.replace(/\/+$/, '');
+    if (cleanPath.endsWith('/v1/chat/completions')) {
+      return `${parsed.origin}${cleanPath}`;
+    }
+    if (cleanPath.endsWith('/v1')) {
+      return `${parsed.origin}${cleanPath}/chat/completions`;
+    }
+    return `${parsed.origin}${cleanPath}/v1/chat/completions`;
+  } catch {
+    return null;
+  }
+}
+
+function extractJsonString(raw: string): string {
+  const trimmed = raw.trim();
+  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = fenced ? fenced[1].trim() : trimmed;
+  if (candidate.startsWith('{') && candidate.endsWith('}')) {
+    return candidate;
+  }
+  const firstBrace = candidate.indexOf('{');
+  const lastBrace = candidate.lastIndexOf('}');
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    return candidate.slice(firstBrace, lastBrace + 1);
+  }
+  return candidate;
+}
+
+class FreeLlmError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+async function callFreeLlmJson(params: {
+  baseUrl: string;
+  apiKey?: string;
+  model?: string;
+  systemInstruction: string;
+  userPrompt: string;
+  schema: Record<string, unknown>;
+}): Promise<string> {
+  const endpoint = normalizeFreeLlmEndpoint(params.baseUrl);
+  if (!endpoint) {
+    throw new FreeLlmError(400, 'Format FREELLMAPI_BASE_URL tidak valid. Gunakan URL http:// atau https://.');
+  }
+
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (params.apiKey && params.apiKey !== 'MY_FREELLMAPI_KEY') {
+    headers.Authorization = `Bearer ${params.apiKey}`;
+  }
+
+  const schemaInstruction = `${params.systemInstruction}\n\nWAJIB balas HANYA berupa satu objek JSON valid tanpa teks pembuka, penutup, atau markdown code fence, sesuai skema JSON berikut:\n${JSON.stringify(params.schema)}`;
+
+  const sendRequest = async (includeResponseFormat: boolean) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), FREELLM_TIMEOUT_MS);
+    try {
+      const body: Record<string, unknown> = {
+        model: params.model || DEFAULT_FREELLM_MODEL,
+        messages: [
+          { role: 'system', content: schemaInstruction },
+          { role: 'user', content: params.userPrompt },
+        ],
+        temperature: 0.7,
+      };
+      if (includeResponseFormat) {
+        body.response_format = { type: 'json_object' };
+      }
+
+      return await fetch(endpoint, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  let res = await sendRequest(true);
+  // Some free upstream providers reject response_format with HTTP 400; retry once without it
+  if (res.status === 400) {
+    res = await sendRequest(false);
+  }
+
+  if (!res.ok) {
+    let detail = '';
+    try {
+      const errBody = await res.text();
+      detail = errBody.slice(0, 200);
+    } catch {
+      // ignore read errors
+    }
+    throw new FreeLlmError(res.status, `FreeLLMAPI error HTTP ${res.status}${detail ? `: ${detail}` : ''}`);
+  }
+
+  const data = (await res.json()) as {
+    choices?: Array<{ message?: { content?: unknown } }>;
+  };
+  const content = data?.choices?.[0]?.message?.content;
+  const rawText =
+    typeof content === 'string'
+      ? content
+      : Array.isArray(content)
+      ? content
+          .map((part) => (typeof part === 'object' && part && 'text' in part ? String((part as { text: unknown }).text) : ''))
+          .join('')
+      : '';
+
+  if (!rawText.trim()) {
+    throw new FreeLlmError(502, 'FreeLLMAPI tidak mengembalikan teks respons.');
+  }
+
+  return extractJsonString(rawText);
+}
+
+function mapAiProviderError(err: unknown): HandlerResult {
+  if (err instanceof FreeLlmError) {
+    if (err.status === 401 || err.status === 403) {
+      return {
+        status: 403,
+        body: { error: 'Autentikasi FreeLLMAPI ditolak. Periksa nilai FREELLMAPI_API_KEY di Variables and Secrets server.' },
+      };
+    }
+    if (err.status === 429) {
+      return {
+        status: 429,
+        body: { error: 'Kuota FreeLLMAPI sedang penuh. Coba beberapa saat lagi atau tambahkan provider lain di server FreeLLMAPI.' },
+      };
+    }
+    if (err.status === 400) {
+      return {
+        status: 400,
+        body: { error: err.message },
+      };
+    }
+    return {
+      status: 502,
+      body: { error: 'Server FreeLLMAPI tidak dapat dijangkau atau mengalami gangguan. Periksa FREELLMAPI_BASE_URL dan status server Anda.' },
+    };
+  }
+  return mapGeminiError(err);
+}
+
+function hasAnyAiProvider(config: AiProviderConfig): boolean {
+  const hasFreeLlm = Boolean(config.freeLlmBaseUrl && normalizeFreeLlmEndpoint(config.freeLlmBaseUrl));
+  const hasGemini = Boolean(config.geminiApiKey && config.geminiApiKey !== 'MY_GEMINI_API_KEY');
+  return hasFreeLlm || hasGemini;
+}
+
+const NO_PROVIDER_ERROR: HandlerResult = {
+  status: 503,
+  body: {
+    error:
+      'Belum ada provider AI yang dikonfigurasi di server. Atur FREELLMAPI_BASE_URL (untuk FreeLLMAPI) atau GEMINI_API_KEY di Variables and Secrets server.',
+  },
+};
+
+async function generateStructuredJson(params: {
+  config: AiProviderConfig;
+  systemInstruction: string;
+  userPrompt: string;
+  schema: Record<string, unknown>;
+}): Promise<{ rawText: string; provider: 'freellmapi' | 'gemini' }> {
+  const validFreeLlm = params.config.freeLlmBaseUrl
+    ? normalizeFreeLlmEndpoint(params.config.freeLlmBaseUrl)
+    : null;
+  const geminiClient = getGeminiClient(params.config.geminiApiKey);
+
+  if (validFreeLlm) {
+    try {
+      const rawText = await callFreeLlmJson({
+        baseUrl: params.config.freeLlmBaseUrl!,
+        apiKey: params.config.freeLlmApiKey,
+        model: params.config.freeLlmModel,
+        systemInstruction: params.systemInstruction,
+        userPrompt: params.userPrompt,
+        schema: params.schema,
+      });
+      return { rawText, provider: 'freellmapi' };
+    } catch (freeErr) {
+      console.warn('FreeLLMAPI request failed:', freeErr);
+      if (!geminiClient) {
+        throw freeErr;
+      }
+      // Fall back transparently to Gemini when configured
+    }
+  }
+
+  if (!geminiClient) {
+    throw new FreeLlmError(503, 'Tidak ada provider AI yang tersedia.');
+  }
+
+  const interaction = await createInteractionWithRetry(() =>
+    geminiClient.interactions.create({
+      model: DEFAULT_MODEL,
+      system_instruction: params.systemInstruction,
+      input: params.userPrompt,
+      generation_config: { thinking_level: 'minimal' },
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: params.schema,
+      },
+      store: false,
+    })
+  );
+
+  const rawText = interaction.output_text?.trim();
+  if (!rawText) {
+    throw new Error('AI tidak mengembalikan hasil teks.');
+  }
+  return { rawText: extractJsonString(rawText), provider: 'gemini' };
 }
 
 function stripEmojis(text: string): string {
@@ -95,7 +352,7 @@ function mapGeminiError(err: unknown): HandlerResult {
     return {
       status: 403,
       body: {
-        error: 'Kunci API Gemini tidak valid atau akses ditolak. Silakan periksa konfigurasi di Settings > Secrets.',
+        error: 'Kunci API Gemini tidak valid atau akses ditolak. Silakan periksa nilai GEMINI_API_KEY di Variables and Secrets server.',
       },
     };
   }
@@ -103,7 +360,7 @@ function mapGeminiError(err: unknown): HandlerResult {
     return {
       status: 429,
       body: {
-        error: 'Kuota API Gemini sedang penuh. Coba beberapa saat lagi atau periksa paket billing di Settings > Secrets.',
+        error: 'Kuota API Gemini sedang penuh. Coba beberapa saat lagi atau periksa kuota billing API key Anda.',
       },
     };
   }
@@ -246,7 +503,10 @@ const CAPTION_RESPONSE_SCHEMA = {
   required: ['caption', 'hashtags'],
 };
 
-export async function handleAnalyzeYouTube(payload: unknown, apiKey?: string): Promise<HandlerResult> {
+export async function handleAnalyzeYouTube(
+  payload: unknown,
+  configOrKey?: string | AiProviderConfig
+): Promise<HandlerResult> {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
     return { status: 400, body: { error: 'Payload permintaan tidak valid.' } };
   }
@@ -270,14 +530,9 @@ export async function handleAnalyzeYouTube(payload: unknown, apiKey?: string): P
     };
   }
 
-  const ai = getGeminiClient(apiKey);
-  if (!ai) {
-    return {
-      status: 503,
-      body: {
-        error: 'Kunci API Gemini belum dikonfigurasi di server. Silakan tambahkan GEMINI_API_KEY di Variables and Secrets server lalu deploy ulang.',
-      },
-    };
+  const aiConfig = normalizeConfig(configOrKey);
+  if (!hasAnyAiProvider(aiConfig)) {
+    return NO_PROVIDER_ERROR;
   }
 
   const topicLabel = customTitle || '';
@@ -321,23 +576,13 @@ Pastikan:
 - Sertakan caption lengkap untuk tiktok, instagram, facebookReels, youtubeShorts, dan twitter tanpa emoji.`;
 
   try {
-    const interaction = await createInteractionWithRetry(() =>
-      ai.interactions.create({
-        model: DEFAULT_MODEL,
-        system_instruction:
-          'Kamu adalah produser konten video pendek Indonesia spesialis TikTok, Instagram Reels, Facebook Reels, YouTube Shorts, dan X. Balas hanya dalam Bahasa Indonesia yang tajam, natural, dan profesional. Dilarang keras menggunakan emoji apa pun dalam seluruh respons.',
-        input: userPrompt,
-        generation_config: { thinking_level: 'minimal' },
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: CLIPS_RESPONSE_SCHEMA,
-        },
-        store: false,
-      })
-    );
-
-    const rawText = interaction.output_text?.trim();
+    const { rawText } = await generateStructuredJson({
+      config: aiConfig,
+      systemInstruction:
+        'Kamu adalah produser konten video pendek Indonesia spesialis TikTok, Instagram Reels, Facebook Reels, YouTube Shorts, dan X. Balas hanya dalam Bahasa Indonesia yang tajam, natural, dan profesional. Dilarang keras menggunakan emoji apa pun dalam seluruh respons.',
+      userPrompt,
+      schema: CLIPS_RESPONSE_SCHEMA,
+    });
     if (!rawText) {
       return {
         status: 502,
@@ -437,12 +682,15 @@ Pastikan:
       },
     };
   } catch (err) {
-    console.error('Gemini analyze error:', err);
-    return mapGeminiError(err);
+    console.error('AI analyze error:', err);
+    return mapAiProviderError(err);
   }
 }
 
-export async function handleGenerateCaption(payload: unknown, apiKey?: string): Promise<HandlerResult> {
+export async function handleGenerateCaption(
+  payload: unknown,
+  configOrKey?: string | AiProviderConfig
+): Promise<HandlerResult> {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
     return { status: 400, body: { error: 'Payload permintaan tidak valid.' } };
   }
@@ -459,34 +707,19 @@ export async function handleGenerateCaption(payload: unknown, apiKey?: string): 
   const platformInput = typeof data.platform === 'string' ? data.platform : 'tiktok';
   const platform = (ALLOWED_PLATFORMS as readonly string[]).includes(platformInput) ? platformInput : 'tiktok';
 
-  const ai = getGeminiClient(apiKey);
-  if (!ai) {
-    return {
-      status: 503,
-      body: {
-        error: 'Kunci API Gemini belum dikonfigurasi di server. Silakan tambahkan GEMINI_API_KEY di Variables and Secrets server lalu deploy ulang.',
-      },
-    };
+  const aiConfig = normalizeConfig(configOrKey);
+  if (!hasAnyAiProvider(aiConfig)) {
+    return NO_PROVIDER_ERROR;
   }
 
   try {
-    const interaction = await createInteractionWithRetry(() =>
-      ai.interactions.create({
-        model: DEFAULT_MODEL,
-        system_instruction:
-          'Kamu adalah copywriter media sosial Indonesia profesional. Buat caption yang engaging dengan panggilan diskusi alami. Dilarang keras menggunakan emoji apa pun.',
-        input: `Buatkan 1 caption Bahasa Indonesia bernada "${tone}" untuk platform ${platform} berdasarkan cuplikan video berjudul: "${clipTitle}". Sertakan tepat 5 hashtag relevan diawali tanda #. Tanpa emoji.`,
-        generation_config: { thinking_level: 'minimal' },
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: CAPTION_RESPONSE_SCHEMA,
-        },
-        store: false,
-      })
-    );
-
-    const rawText = interaction.output_text?.trim();
+    const { rawText } = await generateStructuredJson({
+      config: aiConfig,
+      systemInstruction:
+        'Kamu adalah copywriter media sosial Indonesia profesional. Buat caption yang engaging dengan panggilan diskusi alami. Dilarang keras menggunakan emoji apa pun.',
+      userPrompt: `Buatkan 1 caption Bahasa Indonesia bernada "${tone}" untuk platform ${platform} berdasarkan cuplikan video berjudul: "${clipTitle}". Sertakan tepat 5 hashtag relevan diawali tanda #. Tanpa emoji.`,
+      schema: CAPTION_RESPONSE_SCHEMA,
+    });
     if (!rawText) {
       return { status: 502, body: { error: 'AI tidak mengembalikan caption. Silakan coba lagi.' } };
     }
@@ -512,8 +745,8 @@ export async function handleGenerateCaption(payload: unknown, apiKey?: string): 
       },
     };
   } catch (err) {
-    console.error('Gemini caption error:', err);
-    return mapGeminiError(err);
+    console.error('AI caption error:', err);
+    return mapAiProviderError(err);
   }
 }
 
@@ -582,7 +815,10 @@ function formatHHMMSS(totalSeconds: number): string {
   return [h, m, s].map((v) => String(v).padStart(2, '0')).join(':');
 }
 
-export async function handleAnalyzeTranscript(payload: unknown, apiKey?: string): Promise<HandlerResult> {
+export async function handleAnalyzeTranscript(
+  payload: unknown,
+  configOrKey?: string | AiProviderConfig
+): Promise<HandlerResult> {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
     return { status: 400, body: { error: 'Payload permintaan tidak valid.' } };
   }
@@ -604,14 +840,9 @@ export async function handleAnalyzeTranscript(payload: unknown, apiKey?: string)
     };
   }
 
-  const ai = getGeminiClient(apiKey);
-  if (!ai) {
-    return {
-      status: 503,
-      body: {
-        error: 'Kunci API Gemini belum dikonfigurasi di server. Silakan tambahkan GEMINI_API_KEY di Variables and Secrets server lalu deploy ulang.',
-      },
-    };
+  const aiConfig = normalizeConfig(configOrKey);
+  if (!hasAnyAiProvider(aiConfig)) {
+    return NO_PROVIDER_ERROR;
   }
 
   const systemInstruction = `You are an expert Short-Form Video Strategist and Master Video Editor specializing in YouTube Shorts, TikTok, and Instagram Reels.
@@ -635,22 +866,12 @@ OUTPUT REQUIREMENTS:
 - STRICT PROJECT RULE: Do NOT use any emojis anywhere in the JSON output.`;
 
   try {
-    const interaction = await createInteractionWithRetry(() =>
-      ai.interactions.create({
-        model: DEFAULT_MODEL,
-        system_instruction: systemInstruction,
-        input: `Analyze this long-form video transcript and return ONLY valid JSON matching the schema:\n\n${transcript}`,
-        generation_config: { thinking_level: 'minimal' },
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: TRANSCRIPT_ANALYSIS_SCHEMA,
-        },
-        store: false,
-      })
-    );
-
-    const rawText = interaction.output_text?.trim();
+    const { rawText } = await generateStructuredJson({
+      config: aiConfig,
+      systemInstruction,
+      userPrompt: `Analyze this long-form video transcript and return ONLY valid JSON matching the schema:\n\n${transcript}`,
+      schema: TRANSCRIPT_ANALYSIS_SCHEMA,
+    });
     if (!rawText) {
       return { status: 502, body: { error: 'AI tidak mengembalikan hasil analisis transkrip.' } };
     }
@@ -703,7 +924,7 @@ OUTPUT REQUIREMENTS:
       },
     };
   } catch (err) {
-    console.error('Gemini transcript analysis error:', err);
-    return mapGeminiError(err);
+    console.error('AI transcript analysis error:', err);
+    return mapAiProviderError(err);
   }
 }
